@@ -1,0 +1,403 @@
+#!/usr/bin/env python3
+"""Notas — macOS Tahoe Liquid Glass Notes app synced live with J.A.R.V.I.S."""
+import datetime
+import os
+import sys
+
+sys.path.insert(0, '/home/leonardo/.local/share/leoos')
+import macos_ui
+import notes_store
+
+from PyQt5.QtCore import Qt, QTimer
+from PyQt5.QtGui import QFont, QTextCharFormat
+from PyQt5.QtWidgets import (
+    QApplication, QMainWindow, QWidget, QFrame, QVBoxLayout, QHBoxLayout,
+    QLabel, QPushButton, QLineEdit, QListWidget, QListWidgetItem,
+    QTextEdit, QSplitter,
+)
+
+FOLDERS = ['Todas en mi Leora', 'Notas rápidas', 'Aitana', 'Trabajo']
+
+
+def _short_date(iso):
+    try:
+        dt = datetime.datetime.fromisoformat(iso)
+        if dt.date() == datetime.date.today():
+            return dt.strftime('%H:%M')
+        return dt.strftime('%d/%m/%y')
+    except Exception:
+        return ''
+
+
+class NotesWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle('Notas')
+        self.resize(980, 640)
+        self.setMinimumSize(520, 380)
+        if os.environ.get('QT_QPA_PLATFORM') != 'offscreen':
+            self.setAttribute(Qt.WA_TranslucentBackground, True)
+
+        self.current_folder = 'Todas en mi Leora'
+        self.current_note_id = None
+        self._loading = False
+        self._last_theme = None
+        self._last_sig = None
+
+        self._build_menu()
+        self._build_ui()
+        self._apply_theme()
+        self.reload_list(select_first=True)
+
+        self._save_timer = QTimer(self)
+        self._save_timer.setSingleShot(True)
+        self._save_timer.setInterval(450)
+        self._save_timer.timeout.connect(self._flush_save)
+
+        self._sync_timer = QTimer(self)
+        self._sync_timer.setInterval(2000)
+        self._sync_timer.timeout.connect(self._tick)
+        self._sync_timer.start()
+        try:
+            from ui_v6.theme_watcher import install_appearance_watcher
+            self._theme_watcher = install_appearance_watcher(self, self._apply_theme)
+        except Exception:
+            pass
+
+    def _build_menu(self):
+        mb = self.menuBar()
+        mb.setNativeMenuBar(True)
+        m_file = mb.addMenu('Archivo')
+        m_file.addAction('Nueva nota', self.new_note, 'Ctrl+N')
+        m_file.addAction('Eliminar nota', self.delete_current_note, 'Ctrl+Backspace')
+        m_file.addSeparator()
+        m_file.addAction('Cerrar', self.close, 'Ctrl+W')
+        m_fmt = mb.addMenu('Formato')
+        m_fmt.addAction('Negrita', self.toggle_bold, 'Ctrl+B')
+        m_fmt.addAction('Cursiva', self.toggle_italic, 'Ctrl+I')
+        m_fmt.addAction('Subrayado', self.toggle_underline, 'Ctrl+U')
+        m_fmt.addAction('Lista de tareas', self.insert_checklist, 'Ctrl+Shift+L')
+        m_fmt.addSeparator()
+        m_fmt.addAction('Pegar como Markdown', self.paste_as_markdown, 'Ctrl+Shift+V')
+        m_fmt.addAction('Insertar línea divisoria', self.insert_divider, 'Ctrl+L')
+        m_fmt.addAction('Marcado / Dibujo rápido…', self.insert_quick_markup, 'Ctrl+Shift+D')
+
+    def _build_ui(self):
+        root = QWidget()
+        root.setObjectName('notesRoot')
+        self.setCentralWidget(root)
+        lay = QVBoxLayout(root)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+
+        split = QSplitter(Qt.Horizontal)
+        split.setHandleWidth(1)
+        split.setChildrenCollapsible(False)
+
+        # Pane 1: Folders
+        self.folder_pane = QFrame()
+        self.folder_pane.setObjectName('folderPane')
+        self.folder_pane.setMinimumWidth(185)
+        self.folder_pane.setMaximumWidth(240)
+        fp = QVBoxLayout(self.folder_pane)
+        fp.setContentsMargins(10, 14, 10, 12)
+        fp.setSpacing(8)
+        fh = QLabel('CARPETAS')
+        fh.setObjectName('secHeader')
+        fp.addWidget(fh)
+        self.folder_list = QListWidget()
+        self.folder_list.setObjectName('folderList')
+        for f in FOLDERS:
+            it = QListWidgetItem(f)
+            it.setData(Qt.UserRole, f)
+            self.folder_list.addItem(it)
+        self.folder_list.setCurrentRow(0)
+        self.folder_list.currentItemChanged.connect(self._folder_changed)
+        fp.addWidget(self.folder_list, 1)
+        hint = QLabel('Di «Oye Aitana, anota…» para guardar notas por voz.')
+        hint.setObjectName('syncHint')
+        hint.setWordWrap(True)
+        fp.addWidget(hint)
+        split.addWidget(self.folder_pane)
+
+        # Pane 2: Notes List
+        self.list_pane = QFrame()
+        self.list_pane.setObjectName('listPane')
+        self.list_pane.setMinimumWidth(240)
+        self.list_pane.setMaximumWidth(310)
+        lp = QVBoxLayout(self.list_pane)
+        lp.setContentsMargins(10, 12, 10, 12)
+        lp.setSpacing(8)
+        top_l = QHBoxLayout()
+        top_l.setSpacing(6)
+        self.search = QLineEdit()
+        self.search.setPlaceholderText('Buscar notas…')
+        self.search.textChanged.connect(lambda: self.reload_list(force=True))
+        top_l.addWidget(self.search, 1)
+        self.new_btn = QPushButton('＋')
+        self.new_btn.setObjectName('accentPill')
+        self.new_btn.setToolTip('Nueva nota (Ctrl+N)')
+        self.new_btn.clicked.connect(self.new_note)
+        top_l.addWidget(self.new_btn)
+        lp.addLayout(top_l)
+        self.notes_list = QListWidget()
+        self.notes_list.setObjectName('notesList')
+        self.notes_list.currentItemChanged.connect(self._note_selected)
+        lp.addWidget(self.notes_list, 1)
+        split.addWidget(self.list_pane)
+
+        # Pane 3: Editor
+        self.editor_pane = QFrame()
+        self.editor_pane.setObjectName('editorPane')
+        ep = QVBoxLayout(self.editor_pane)
+        ep.setContentsMargins(20, 12, 20, 14)
+        ep.setSpacing(10)
+
+        tbar = QHBoxLayout()
+        tbar.setSpacing(6)
+        self.meta_lbl = QLabel('')
+        self.meta_lbl.setObjectName('syncHint')
+        tbar.addWidget(self.meta_lbl)
+        tbar.addStretch(1)
+        for lbl, slot in (
+            ('B', self.toggle_bold),
+            ('I', self.toggle_italic),
+            ('U', self.toggle_underline),
+            ('☑ Lista', self.insert_checklist),
+            ('MD', self.paste_as_markdown),
+            ('―', self.insert_divider),
+            ('✎', self.insert_quick_markup),
+            ('🎨 Dibujar', self.insert_freehand_sketch),
+            ('🔗 Sección', self.insert_section_link),
+            ('Eliminar', self.delete_current_note),
+        ):
+            b = QPushButton(lbl)
+            b.setObjectName('toolBtn')
+            b.clicked.connect(slot)
+            tbar.addWidget(b)
+        ep.addLayout(tbar)
+
+        self.title_edit = QLineEdit()
+        self.title_edit.setObjectName('noteTitle')
+        self.title_edit.setPlaceholderText('Título de la nota…')
+        self.title_edit.textEdited.connect(self._schedule_save)
+        ep.addWidget(self.title_edit)
+
+        self.body_edit = QTextEdit()
+        self.body_edit.setObjectName('noteBody')
+        self.body_edit.setPlaceholderText('Empieza a escribir…')
+        self.body_edit.textChanged.connect(self._schedule_save)
+        ep.addWidget(self.body_edit, 1)
+
+        split.addWidget(self.editor_pane)
+        split.setSizes([205, 265, 510])
+        split.setStretchFactor(0, 0)
+        split.setStretchFactor(1, 0)
+        split.setStretchFactor(2, 1)
+        lay.addWidget(split, 1)
+
+    def _folder_changed(self, cur, _prev):
+        if not cur:
+            return
+        self._flush_save()
+        self.current_folder = cur.data(Qt.UserRole)
+        self.reload_list(select_first=True, force=True)
+
+    def new_note(self):
+        self._flush_save()
+        folder = 'Notas rápidas' if self.current_folder == 'Todas en mi Leora' else self.current_folder
+        created = notes_store.create_note('Nueva nota', '', folder=folder)
+        self.current_note_id = created['id']
+        self.reload_list(force=True)
+        self.title_edit.setFocus()
+        self.title_edit.selectAll()
+
+    def delete_current_note(self):
+        if not self.current_note_id:
+            return
+        notes_store.delete_note(self.current_note_id)
+        self.current_note_id = None
+        self.reload_list(select_first=True, force=True)
+
+    def _schedule_save(self):
+        if not self._loading and self.current_note_id:
+            self._save_timer.start()
+
+    def _flush_save(self):
+        if not self.current_note_id or self._loading:
+            return
+        title = self.title_edit.text().strip() or 'Sin título'
+        body = self.body_edit.toPlainText()
+        notes_store.update_note(self.current_note_id, title, body)
+        self.reload_list(force=True)
+
+    def _note_selected(self, cur, _prev):
+        if self._loading:
+            return
+        if not cur:
+            self.current_note_id = None
+            return
+        data = cur.data(Qt.UserRole)
+        if not data:
+            return
+        if self.current_note_id and self.current_note_id != data['id']:
+            self._flush_save()
+        self._loading = True
+        self.current_note_id = data['id']
+        self.title_edit.setText(data['title'])
+        self.body_edit.setPlainText(data['body'])
+        self.meta_lbl.setText(f"{data['folder']} · Actualizada {_short_date(data['updated_at'])}")
+        self._loading = False
+
+    def reload_list(self, select_first=False, force=False):
+        counts = notes_store.folder_counts()
+        for i in range(self.folder_list.count()):
+            it = self.folder_list.item(i)
+            f = it.data(Qt.UserRole)
+            it.setText(f'{f}  ({counts.get(f, 0)})')
+
+        items = notes_store.list_notes(self.current_folder, self.search.text())
+        sig = (self.current_folder, self.search.text(), [(n['id'], n['title'], n['updated_at']) for n in items])
+        if not force and sig == self._last_sig:
+            return
+        self._last_sig = sig
+
+        self._loading = True
+        self.notes_list.clear()
+        sel_row = -1
+        for idx, n in enumerate(items):
+            snippet = ' '.join(n['body'].split())[:62] or 'Sin texto adicional'
+            it = QListWidgetItem(f"{n['title']}\n{_short_date(n['updated_at'])}  {snippet}")
+            it.setData(Qt.UserRole, n)
+            self.notes_list.addItem(it)
+            if n['id'] == self.current_note_id:
+                sel_row = idx
+        if sel_row == -1 and select_first and items:
+            sel_row = 0
+        self._loading = False
+
+        if sel_row >= 0:
+            self.notes_list.setCurrentRow(sel_row)
+            self._note_selected(self.notes_list.item(sel_row), None)
+        elif not items:
+            self._loading = True
+            self.current_note_id = None
+            self.title_edit.clear()
+            self.body_edit.clear()
+            self.meta_lbl.setText('Pulsa ＋ para crear tu primera nota')
+            self._loading = False
+
+    def toggle_bold(self):
+        fmt = QTextCharFormat()
+        fmt.setFontWeight(QFont.Normal if self.body_edit.fontWeight() > QFont.Normal else QFont.Bold)
+        self.body_edit.mergeCurrentCharFormat(fmt)
+
+    def toggle_italic(self):
+        self.body_edit.setFontItalic(not self.body_edit.fontItalic())
+
+    def toggle_underline(self):
+        self.body_edit.setFontUnderline(not self.body_edit.fontUnderline())
+
+    def insert_checklist(self):
+        self.body_edit.insertPlainText('\n☐ ')
+
+    def paste_as_markdown(self):
+        from ui_v6.notes_tools import paste_markdown_into
+        if paste_markdown_into(self.body_edit):
+            self._schedule_save()
+
+    def insert_divider(self):
+        from ui_v6.notes_tools import insert_divider_line
+        insert_divider_line(self.body_edit)
+        self._schedule_save()
+
+    def insert_quick_markup(self):
+        from ui_v6.notes_tools import QuickMarkupDialog
+        dlg = QuickMarkupDialog(self)
+        if dlg.exec_() == QuickMarkupDialog.Accepted and dlg.saved_path:
+            cur = self.body_edit.textCursor()
+            cur.insertHtml(f"<br/><img src='{dlg.saved_path.as_uri()}' width='420'/><br/>")
+            self.body_edit.setTextCursor(cur)
+            self._schedule_save()
+
+    def _tick(self):
+        self._apply_theme()
+        if not self._save_timer.isActive():
+            self.reload_list()
+
+    def showEvent(self, ev):
+        super().showEvent(ev)
+        QTimer.singleShot(50, lambda: macos_ui.apply_kde_blur(self))
+
+    def closeEvent(self, ev):
+        self._flush_save()
+        super().closeEvent(ev)
+
+    def _apply_theme(self):
+        cur = macos_ui.read_appearance_full()
+        if cur == self._last_theme:
+            return
+        self._last_theme = cur
+        dk, op, opaque, accent = cur
+        c = macos_ui.palette(dark=dk, opacity=op, reduce_transparency=opaque, accent_color=accent)
+        macos_ui.sync_qt_palette(self, c)
+        self.setStyleSheet('''
+        QMainWindow { background: transparent; }
+        QWidget#notesRoot { background: transparent; font-family: "Inter", sans-serif; color: %(text)s; }
+        QFrame#folderPane { background: %(side_bg)s; border-right: 1px solid %(border)s; }
+        QFrame#listPane { background: %(bar_bg)s; border-right: 1px solid %(border)s; }
+        QFrame#editorPane { background: %(win_bg)s; }
+        QLabel#secHeader { font-size: 10.5px; font-weight: 700; letter-spacing: 1px; color: %(muted)s; padding: 2px 6px; }
+        QLabel#syncHint { font-size: 11.5px; color: %(muted)s; }
+        QListWidget { background: transparent; border: none; color: %(text)s; outline: 0; }
+        QListWidget#folderList::item { padding: 8px 10px; border-radius: 10px; font-size: 13px; }
+        QListWidget#folderList::item:selected { background: %(yellow)s; color: #1d1d1f; font-weight: 600; }
+        QListWidget#notesList::item { padding: 10px 10px; border-radius: 11px; margin-bottom: 4px; font-size: 12.5px; }
+        QListWidget#notesList::item:hover { background: %(hover_bg)s; }
+        QListWidget#notesList::item:selected { background: rgba(255, 214, 10, 0.24); border: 1px solid %(yellow)s; color: %(text)s; }
+        QLineEdit { background: %(input_bg)s; color: %(text)s; border: 1px solid %(border)s; border-radius: 10px; padding: 6px 10px; }
+        QLineEdit#noteTitle { background: transparent; border: none; font-size: 22px; font-weight: 700; color: %(text)s; padding: 4px 0px; }
+        QTextEdit#noteBody { background: transparent; border: none; font-size: 14px; color: %(text)s; line-height: 1.5; }
+        QPushButton#accentPill {
+            background: %(yellow)s; color: #1d1d1f; border: none;
+            min-width: 30px; max-width: 30px; min-height: 30px; border-radius: 15px; font-size: 16px; font-weight: 700;
+        }
+        QPushButton#toolBtn {
+            background: %(hover_bg)s; color: %(text)s; border: 1px solid %(border)s;
+            min-height: 26px; border-radius: 12px; padding: 0px 10px; font-size: 12px;
+        }
+        QPushButton#toolBtn:hover { border-color: %(yellow)s; }
+        QSplitter, QSplitter::handle { background: transparent; width: 1px; }
+        ''' % c + macos_ui.mac_common_qss(c))
+        macos_ui.apply_kde_blur(self, 16)
+        self.update()
+
+    def insert_freehand_sketch(self):
+        from ui_v6.notes_sketch_links import show_sketch_dialog
+        png = show_sketch_dialog(parent=self)
+        if png:
+            self.body_edit.insertHtml(f'<br><img src="file://{png}" width="440"><br>')
+            self._schedule_save()
+
+    def insert_section_link(self):
+        from PyQt5.QtWidgets import QInputDialog
+        from ui_v6.notes_sketch_links import extract_headings, format_section_link
+        heads = extract_headings(self.body_edit.toPlainText())
+        items = [h['title'] for h in heads] or ['Resumen', 'Ideas', 'Tareas']
+        sec, ok = QInputDialog.getItem(self, 'Enlace a sección', 'Elige o escribe una sección:', items, 0, True)
+        if ok and sec.strip():
+            lnk = format_section_link(self.title_edit.text().strip() or 'Nota', sec.strip())
+            self.body_edit.insertPlainText(f' {lnk} ')
+            self._schedule_save()
+
+
+def main():
+    app = QApplication(sys.argv)
+    app.setApplicationName('Notas')
+    w = NotesWindow()
+    w.show()
+    sys.exit(app.exec_())
+
+
+if __name__ == '__main__':
+    main()

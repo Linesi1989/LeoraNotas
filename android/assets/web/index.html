@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover" />
+  <title>LeoraNotas</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand-row">
+      <span class="logo">📝</span>
+      <div>
+        <h1>LeoraNotas</h1>
+        <div class="sub" id="top-sub">Notas · Voz · Recordatorios</div>
+      </div>
+    </div>
+    <button class="fab-mini" id="btn-primary-add" type="button">+ Nueva</button>
+  </header>
+
+  <main id="view-notes" class="view active">
+    <div class="search-bar">
+      <input id="note-search" type="search" placeholder="Buscar notas..." />
+    </div>
+    <div class="folder-strip" id="folder-strip"></div>
+    <div class="cards-list" id="notes-list"></div>
+  </main>
+
+  <main id="view-voice" class="view">
+    <div class="rec-card">
+      <div class="rec-timer" id="rec-timer">00:00</div>
+      <div class="rec-hint" id="rec-hint">Toca para grabar una nota de voz en alta calidad (M4A)</div>
+      <button class="rec-btn" id="btn-rec" type="button">🎙️ Grabar</button>
+    </div>
+    <div class="cards-list" id="voice-list"></div>
+  </main>
+
+  <main id="view-reminders" class="view">
+    <div class="rem-form">
+      <input id="rem-title" type="text" placeholder="¿Qué quieres recordar?" />
+      <div class="rem-row">
+        <input id="rem-when" type="datetime-local" />
+        <button class="accent-btn" id="btn-add-rem" type="button">⏰ Guardar</button>
+      </div>
+    </div>
+    <div class="cards-list" id="rem-list"></div>
+  </main>
+
+  <!-- Note Editor Full-Screen Sheet -->
+  <section id="editor-sheet" class="sheet hidden">
+    <div class="sheet-hdr">
+      <button class="ghost-btn" id="ed-back" type="button">← Volver</button>
+      <div class="sheet-acts">
+        <button class="ghost-btn" id="ed-pin" type="button" title="Fijar">📌</button>
+        <button class="ghost-btn" id="ed-check" type="button" title="Añadir casilla">☑️</button>
+        <button class="ghost-btn" id="ed-share" type="button" title="Compartir">↗</button>
+        <button class="ghost-btn danger" id="ed-del" type="button" title="Eliminar">🗑</button>
+      </div>
+    </div>
+    <div class="ed-meta-row">
+      <select id="ed-folder"></select>
+      <span id="ed-date"></span>
+    </div>
+    <input id="ed-title" class="ed-title" type="text" placeholder="Título de la nota" />
+    <textarea id="ed-body" class="ed-body" placeholder="Escribe aquí tus ideas, listas o apuntes..."></textarea>
+  </section>
+
+  <nav class="tabbar">
+    <button class="tab on" data-tab="notes" type="button"><span>📝</span><small>Notas</small></button>
+    <button class="tab" data-tab="voice" type="button"><span>🎙️</span><small>Voz</small></button>
+    <button class="tab" data-tab="reminders" type="button"><span>⏰</span><small>Recordatorios</small></button>
+  </nav>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="./app.js"></script>
+</body>
+</html>

@@ -1,0 +1,367 @@
+#!/usr/bin/env python3
+"""Notas de Voz — macOS Tahoe Liquid Glass Voice Memos with offline Parakeet v3 transcription & Notes export."""
+import datetime
+import math
+import os
+import struct
+import subprocess
+import sys
+import threading
+import wave
+from pathlib import Path
+
+sys.path.insert(0, '/home/leonardo/.local/share/leoos')
+sys.path.insert(0, '/home/leonardo/Aitana/src')
+import macos_ui
+import notes_store
+
+from PyQt5.QtCore import Qt, QTimer, pyqtSignal
+from PyQt5.QtGui import QColor, QPainter, QPen
+from PyQt5.QtWidgets import (
+    QApplication, QMainWindow, QWidget, QFrame, QVBoxLayout, QHBoxLayout,
+    QLabel, QPushButton, QListWidget, QListWidgetItem, QTextEdit,
+)
+
+MEMOS_DIR = Path.home() / 'Música/Notas de Voz'
+
+
+class WaveformWidget(QWidget):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setMinimumHeight(110)
+        self.bars = [0.06] * 56
+        self.recording = False
+
+    def push_level(self, level):
+        self.bars.pop(0)
+        self.bars.append(max(0.05, min(1.0, float(level))))
+        self.update()
+
+    def paintEvent(self, ev):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        w, h = self.width(), self.height()
+        mid = h / 2.0
+        n = len(self.bars)
+        step = w / float(max(1, n))
+        col = QColor('#FF453A') if self.recording else QColor('#0A84FF')
+        p.setPen(QPen(col, max(2.2, step * 0.45), Qt.SolidLine, Qt.RoundCap))
+        for i, amp in enumerate(self.bars):
+            x = (i + 0.5) * step
+            half = max(3.0, amp * (h * 0.44))
+            p.drawLine(int(x), int(mid - half), int(x), int(mid + half))
+
+
+class VoiceMemosWindow(QMainWindow):
+    level_sig = pyqtSignal(float)
+    transcribed_sig = pyqtSignal(str, str)
+
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle('Notas de Voz')
+        self.resize(860, 560)
+        self.setMinimumSize(640, 420)
+        if os.environ.get('QT_QPA_PLATFORM') != 'offscreen':
+            self.setAttribute(Qt.WA_TranslucentBackground, True)
+
+        try:
+            os.makedirs(str(MEMOS_DIR.resolve()), exist_ok=True)
+        except OSError:
+            fb_memos = Path.home() / '.local/share/leoos/notas-voz'
+            fb_memos.mkdir(parents=True, exist_ok=True)
+        self._rec_proc = None
+        self._play_proc = None
+        self._rec_stop = threading.Event()
+        self._rec_seconds = 0
+        self._current_wav = None
+        self._last_theme = None
+
+        self._build_menu()
+        self._build_ui()
+        self.level_sig.connect(self.wave.push_level)
+        self.transcribed_sig.connect(self._on_transcribed)
+
+        self._apply_theme()
+        self.reload_list()
+
+        self._rec_timer = QTimer(self)
+        self._rec_timer.setInterval(1000)
+        self._rec_timer.timeout.connect(self._tick_rec)
+
+        self._theme_timer = QTimer(self)
+        self._theme_timer.setInterval(1500)
+        self._theme_timer.timeout.connect(self._apply_theme)
+        self._theme_timer.start()
+
+    def _build_menu(self):
+        mb = self.menuBar()
+        mb.setNativeMenuBar(True)
+        mf = mb.addMenu('Archivo')
+        mf.addAction('Nueva grabación', self.toggle_record, 'Ctrl+N')
+        mf.addAction('Transcribir con Aitana', self.transcribe_selected, 'Ctrl+T')
+        mf.addAction('Guardar transcripción en Notas', self.send_to_notes, 'Ctrl+S')
+        mf.addSeparator()
+        mf.addAction('Cerrar', self.close, 'Ctrl+W')
+
+    def _build_ui(self):
+        root = QWidget()
+        root.setObjectName('vmRoot')
+        self.setCentralWidget(root)
+        lay = QHBoxLayout(root)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+
+        self.sidebar = QFrame()
+        self.sidebar.setObjectName('vmSidebar')
+        self.sidebar.setFixedWidth(260)
+        sb = QVBoxLayout(self.sidebar)
+        sb.setContentsMargins(12, 16, 12, 12)
+        sb.setSpacing(10)
+        hdr = QLabel('Todas las grabaciones')
+        hdr.setObjectName('vmTitle')
+        sb.addWidget(hdr)
+        self.list_w = QListWidget()
+        self.list_w.currentItemChanged.connect(self._selected)
+        sb.addWidget(self.list_w, 1)
+        lay.addWidget(self.sidebar)
+
+        self.main = QFrame()
+        self.main.setObjectName('vmMain')
+        ml = QVBoxLayout(self.main)
+        ml.setContentsMargins(24, 20, 24, 18)
+        ml.setSpacing(14)
+
+        self.sel_title = QLabel('Listo para grabar')
+        self.sel_title.setObjectName('vmHeading')
+        ml.addWidget(self.sel_title)
+
+        self.timer_lbl = QLabel('00:00')
+        self.timer_lbl.setObjectName('vmTimer')
+        ml.addWidget(self.timer_lbl)
+
+        self.wave = WaveformWidget()
+        ml.addWidget(self.wave)
+
+        controls = QHBoxLayout()
+        controls.setSpacing(10)
+        self.rec_btn = QPushButton('● Grabar')
+        self.rec_btn.setObjectName('recBtn')
+        self.rec_btn.clicked.connect(self.toggle_record)
+        controls.addWidget(self.rec_btn)
+
+        self.play_btn = QPushButton('▶ Reproducir')
+        self.play_btn.setObjectName('pillBtn')
+        self.play_btn.clicked.connect(self.toggle_play)
+        controls.addWidget(self.play_btn)
+
+        self.tr_btn = QPushButton('Transcribir (Aitana)')
+        self.tr_btn.setObjectName('pillBtn')
+        self.tr_btn.clicked.connect(self.transcribe_selected)
+        controls.addWidget(self.tr_btn)
+
+        self.to_notes_btn = QPushButton('Enviar a Notas')
+        self.to_notes_btn.setObjectName('pillBtn')
+        self.to_notes_btn.clicked.connect(self.send_to_notes)
+        controls.addWidget(self.to_notes_btn)
+
+        self.del_btn = QPushButton('Eliminar')
+        self.del_btn.setObjectName('pillBtn')
+        self.del_btn.clicked.connect(self.delete_selected)
+        controls.addWidget(self.del_btn)
+        controls.addStretch(1)
+        ml.addLayout(controls)
+
+        self.transcript = QTextEdit()
+        self.transcript.setObjectName('vmTranscript')
+        self.transcript.setPlaceholderText('Pulsa «Transcribir (Aitana)» para convertir cualquier nota de voz a texto sin salir del equipo…')
+        ml.addWidget(self.transcript, 1)
+
+        lay.addWidget(self.main, 1)
+
+    def reload_list(self):
+        self.list_w.clear()
+        wavs = sorted(MEMOS_DIR.glob('*.wav'), key=lambda p: p.stat().st_mtime, reverse=True)
+        for p in wavs:
+            try:
+                with wave.open(str(p), 'rb') as wf:
+                    dur = wf.getnframes() / float(wf.getframerate() or 16000)
+            except Exception:
+                dur = 0.0
+            m, s = divmod(int(round(dur)), 60)
+            it = QListWidgetItem(f'{p.stem}\n{m:02d}:{s:02d}')
+            it.setData(Qt.UserRole, str(p))
+            self.list_w.addItem(it)
+        if wavs:
+            self.list_w.setCurrentRow(0)
+
+    def _selected(self, cur, _prev):
+        if not cur:
+            self._current_wav = None
+            return
+        self._current_wav = Path(cur.data(Qt.UserRole))
+        self.sel_title.setText(self._current_wav.stem)
+        txt_file = self._current_wav.with_suffix('.txt')
+        self.transcript.setPlainText(txt_file.read_text(encoding='utf-8') if txt_file.is_file() else '')
+
+    def toggle_record(self):
+        if self._rec_proc is not None:
+            self._rec_stop.set()
+            self._rec_timer.stop()
+            self.wave.recording = False
+            self.rec_btn.setText('● Grabar')
+            return
+        self._stop_play()
+        stamp = datetime.datetime.now().strftime('Nota %Y-%m-%d %H-%M-%S')
+        out_path = MEMOS_DIR / f'{stamp}.wav'
+        self._rec_stop.clear()
+        self._rec_seconds = 0
+        self.timer_lbl.setText('00:00')
+        self.sel_title.setText(f'Grabando: {stamp}')
+        self.wave.recording = True
+        self.rec_btn.setText('■ Detener')
+        self._rec_timer.start()
+
+        def worker():
+            chunks = []
+            proc = subprocess.Popen(
+                ['parec', '--raw', '--format=s16le', '--rate=16000', '--channels=1', '--latency-msec=40'],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            )
+            self._rec_proc = proc
+            try:
+                while not self._rec_stop.is_set():
+                    data = proc.stdout.read(1600)
+                    if not data:
+                        break
+                    chunks.append(data)
+                    samples = struct.unpack(f'<{len(data)//2}h', data)
+                    rms = math.sqrt(sum(s * s for s in samples) / max(1, len(samples))) / 32768.0
+                    self.level_sig.emit(min(1.0, rms * 6.0))
+            finally:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=1.5)
+                except Exception:
+                    proc.kill()
+                self._rec_proc = None
+                pcm = b''.join(chunks)
+                if pcm:
+                    with wave.open(str(out_path), 'wb') as wf:
+                        wf.setnchannels(1)
+                        wf.setsampwidth(2)
+                        wf.setframerate(16000)
+                        wf.writeframes(pcm)
+                QTimer.singleShot(50, self.reload_list)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _tick_rec(self):
+        self._rec_seconds += 1
+        m, s = divmod(self._rec_seconds, 60)
+        self.timer_lbl.setText(f'{m:02d}:{s:02d}')
+
+    def _stop_play(self):
+        if self._play_proc is not None and self._play_proc.poll() is None:
+            self._play_proc.terminate()
+        self._play_proc = None
+        self.play_btn.setText('▶ Reproducir')
+
+    def toggle_play(self):
+        if self._play_proc is not None and self._play_proc.poll() is None:
+            self._stop_play()
+            return
+        if not self._current_wav or not self._current_wav.is_file():
+            return
+        self._play_proc = subprocess.Popen(['paplay', str(self._current_wav)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.play_btn.setText('■ Parar')
+
+    def transcribe_selected(self):
+        if not self._current_wav or not self._current_wav.is_file():
+            return
+        wav = self._current_wav
+        self.transcript.setPlainText('Transcribiendo localmente con Parakeet v3…')
+        self.tr_btn.setEnabled(False)
+
+        def run():
+            try:
+                import parakeet_asr
+                txt = parakeet_asr.parakeet.transcribe(str(wav), lambda: None)
+                self.transcribed_sig.emit(str(wav), txt or '(Sin voz detectada)')
+            except Exception as err:
+                self.transcribed_sig.emit(str(wav), f'No se pudo transcribir: {err}')
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def _on_transcribed(self, wav_path, text):
+        self.tr_btn.setEnabled(True)
+        Path(wav_path).with_suffix('.txt').write_text(text, encoding='utf-8')
+        if self._current_wav and str(self._current_wav) == wav_path:
+            self.transcript.setPlainText(text)
+
+    def send_to_notes(self):
+        txt = self.transcript.toPlainText().strip()
+        if not txt:
+            return
+        title = self._current_wav.stem if self._current_wav else 'Nota de Voz'
+        notes_store.create_note(title, txt, folder='Aitana')
+        self.sel_title.setText(f'{title} · Guardada en Notas ✓')
+
+    def delete_selected(self):
+        self._stop_play()
+        if self._current_wav and self._current_wav.is_file():
+            self._current_wav.unlink(missing_ok=True)
+            self._current_wav.with_suffix('.txt').unlink(missing_ok=True)
+            self.reload_list()
+
+    def showEvent(self, ev):
+        super().showEvent(ev)
+        QTimer.singleShot(50, lambda: macos_ui.apply_kde_blur(self))
+
+    def closeEvent(self, ev):
+        self._rec_stop.set()
+        self._stop_play()
+        super().closeEvent(ev)
+
+    def _apply_theme(self):
+        cur = macos_ui.read_appearance()
+        if cur == self._last_theme:
+            return
+        self._last_theme = cur
+        c = macos_ui.palette(*cur)
+        self.setStyleSheet('''
+        QMainWindow { background: transparent; }
+        QWidget#vmRoot { background: transparent; font-family: "Inter", sans-serif; color: %(text)s; }
+        QFrame#vmSidebar { background: %(side_bg)s; border-right: 1px solid %(border)s; }
+        QFrame#vmMain { background: %(win_bg)s; }
+        QLabel#vmTitle { font-size: 16px; font-weight: 700; color: %(text)s; }
+        QLabel#vmHeading { font-size: 20px; font-weight: 700; color: %(text)s; }
+        QLabel#vmTimer { font-size: 30px; font-weight: 300; color: %(muted)s; }
+        QListWidget { background: transparent; border: none; color: %(text)s; outline: 0; }
+        QListWidget::item { padding: 9px 10px; border-radius: 11px; margin-bottom: 4px; }
+        QListWidget::item:selected { background: %(accent)s; color: #ffffff; }
+        QPushButton#recBtn {
+            background: %(red)s; color: #ffffff; border: none;
+            min-height: 32px; border-radius: 16px; padding: 0px 18px; font-weight: 600;
+        }
+        QPushButton#pillBtn {
+            background: %(hover_bg)s; color: %(text)s; border: 1px solid %(border)s;
+            min-height: 30px; border-radius: 15px; padding: 0px 13px; font-size: 12.5px;
+        }
+        QTextEdit#vmTranscript {
+            background: %(card_bg)s; color: %(text)s; border: 1px solid %(border)s;
+            border-radius: 14px; padding: 12px; font-size: 13.5px;
+        }
+        ''' % c)
+        macos_ui.apply_kde_blur(self)
+
+
+def main():
+    app = QApplication(sys.argv)
+    app.setApplicationName('Notas de Voz')
+    w = VoiceMemosWindow()
+    w.show()
+    sys.exit(app.exec_())
+
+
+if __name__ == '__main__':
+    main()
